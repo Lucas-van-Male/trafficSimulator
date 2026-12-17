@@ -28,11 +28,14 @@ class Segment(ABC):
         else:
             self.get_heading = interp1d(linspace(0, 1, len(self.points)-1), headings, axis=0)
 
+        # Cache length: it is needed every frame for every vehicle
+        self.length = sum(
+            distance.euclidean(self.points[i], self.points[i+1])
+            for i in range(len(self.points) - 1)
+        )
+
     def get_length(self):
-        length = 0
-        for i in range(len(self.points) -1):
-            length += distance.euclidean(self.points[i], self.points[i+1])
-        return length
+        return self.length
 
     def add_vehicle(self, veh):
         self.vehicles.append(veh.id)

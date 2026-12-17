@@ -30,6 +30,8 @@ class Vehicle:
         self.v = 0
         self.a = 0
         self.stopped = False
+        self.is_ego = False
+        self.odometer = 0.0  # total distance driven (m)
 
     def init_properties(self):
         self.sqrt_ab = 2*np.sqrt(self.a_max*self.b_max)
@@ -37,14 +39,21 @@ class Vehicle:
 
     def update(self, lead, dt):
         # Update position and velocity
+        x_before = self.x
+        self._move(dt)
+        self.odometer += max(0.0, self.x - x_before)
+
+        self._update_acceleration(lead)
+
+    def _move(self, dt):
         if self.v + self.a*dt < 0:
             self.x -= 1/2*self.v*self.v/self.a
             self.v = 0
         else:
             self.v += self.a*dt
             self.x += self.v*dt + self.a*dt*dt/2
-        
-        # Update acceleration
+
+    def _update_acceleration(self, lead):
         alpha = 0
         if lead:
             delta_x = lead.x - self.x - lead.l
@@ -53,6 +62,8 @@ class Vehicle:
             alpha = (self.s0 + max(0, self.T*self.v + delta_v*self.v/self.sqrt_ab)) / delta_x
 
         self.a = self.a_max * (1-(self.v/self.v_max)**4 - alpha**2)
+        # Physical limit: tyres cannot brake harder than about 1 g
+        self.a = max(self.a, -9.0)
 
         if self.stopped: 
             self.a = -self.b_max*self.v/self.v_max

@@ -1,15 +1,21 @@
 import dearpygui.dearpygui as dpg
 
+from .city_renderer import draw_city, draw_car, GRASS
+
 
 class Window:
     def __init__(self, simulation):
         self.simulation = simulation
+        self.city = getattr(simulation, "city", None)
+        self.ego = getattr(simulation, "ego", None)
 
-        self.zoom = 7
+        self.zoom = 6 if self.city else 7
         self.offset = (0, 0)
         self.speed = 1
 
         self.is_running = False
+        self.follow_ego = self.has_follow_target()
+        self.show_paths = self.city is None
 
         self.is_dragging = False
         self.old_offset = (0, 0)
@@ -20,6 +26,10 @@ class Window:
         self.create_windows()
         self.create_handlers()
         self.resize_windows()
+
+        if self.city:
+            # Static map: drawn once, only moved/zoomed afterwards
+            draw_city(self.city, "MapCanvas")
 
     def setup(self):
         dpg.create_context()
@@ -68,6 +78,7 @@ class Window:
         )
         
         dpg.add_draw_node(tag="OverlayCanvas", parent="MainWindow")
+        dpg.add_draw_node(tag="MapCanvas", parent="MainWindow")
         dpg.add_draw_node(tag="Canvas", parent="MainWindow")
 
         with dpg.window(
@@ -82,7 +93,7 @@ class Window:
 
                 with dpg.group(horizontal=True):
                     dpg.add_button(label="Run", tag="RunStopButton", callback=self.toggle)
-                    dpg.add_button(label="Next frame", callback=self.simulation.update)
+                    dpg.add_button(label="Next frame", callback=lambda: self.step(1))
 
                 dpg.add_slider_int(tag="SpeedInput", label="Speed", min_value=1, max_value=100,default_value=1, callback=self.set_speed)
             
@@ -103,14 +114,30 @@ class Window:
                     with dpg.table_row():
                         dpg.add_text("Frame:")
                         dpg.add_text("_", tag="FrameStatus")
-            
-            
+
+            self.create_extra_panels()
+
+            if self.ego is not None:
+                with dpg.collapsing_header(label="My Car", default_open=True):
+                    with dpg.table(header_row=False):
+                        dpg.add_table_column()
+                        dpg.add_table_column()
+                        for label, tag in (("Speed:", "EgoSpeed"), ("Speed limit:", "EgoLimit"),
+                                           ("Acceleration:", "EgoAccel"), ("Next move:", "EgoNext"),
+                                           ("Intersection:", "EgoRight"), ("Distance:", "EgoOdo")):
+                            with dpg.table_row():
+                                dpg.add_text(label)
+                                dpg.add_text("_", tag=tag)
+
             with dpg.collapsing_header(label="Camera Control", default_open=True):
-    
-                dpg.add_slider_float(tag="ZoomSlider", label="Zoom", min_value=0.1, max_value=100, default_value=self.zoom,callback=self.set_offset_zoom)            
+
+                if self.has_follow_target():
+                    dpg.add_checkbox(tag="FollowCheckbox", label=self.follow_label, default_value=self.follow_ego, callback=self.set_follow)
+                dpg.add_checkbox(tag="PathsCheckbox", label="Show lane paths (debug)", default_value=self.show_paths, callback=self.set_show_paths)
+                dpg.add_slider_float(tag="ZoomSlider", label="Zoom", min_value=0.1, max_value=100, default_value=self.zoom,callback=self.set_offset_zoom)
                 with dpg.group():
-                    dpg.add_slider_float(tag="OffsetXSlider", label="X Offset", min_value=-100, max_value=100, default_value=self.offset[0], callback=self.set_offset_zoom)
-                    dpg.add_slider_float(tag="OffsetYSlider", label="Y Offset", min_value=-100, max_value=100, default_value=self.offset[1], callback=self.set_offset_zoom)
+                    dpg.add_slider_float(tag="OffsetXSlider", label="X Offset", min_value=-300, max_value=300, default_value=self.offset[0], callback=self.set_offset_zoom)
+                    dpg.add_slider_float(tag="OffsetYSlider", label="Y Offset", min_value=-300, max_value=300, default_value=self.offset[1], callback=self.set_offset_zoom)
 
     def resize_windows(self):
         width = dpg.get_viewport_width()
@@ -145,7 +172,70 @@ class Window:
         dpg.set_value("TimeStatus", f"{self.simulation.t:.2f}s")
         dpg.set_value("FrameStatus", self.simulation.frame_count)
 
-        
+        if self.ego is not None:
+            self.update_ego_panel()
+        self.update_extra_panels()
+
+    # Hooks for subclasses (e.g. the training window) ----------------------
+    follow_label = "Follow my car"
+
+    def has_follow_target(self):
+        return self.ego is not None
+
+    def follow_position(self):
+        return self.ego_position()
+
+    def create_extra_panels(self):
+        pass
+
+    def update_extra_panels(self):
+        pass
+
+    def draw_extra(self):
+        pass
+
+    def step(self, n):
+        self.simulation.run(n)
+
+    def update_ego_panel(self):
+        sim, ego = self.simulation, self.ego
+        dpg.set_value("EgoSpeed", f"{ego.v * 3.6:.0f} km/h")
+        dpg.set_value("EgoLimit", f"{ego.v_max * 3.6:.0f} km/h")
+        dpg.set_value("EgoAccel", f"{ego.a:+.1f} m/s2")
+        dpg.set_value("EgoOdo", f"{ego.odometer:.0f} m")
+
+        next_move = "-"
+        for idx, dist in sim.upcoming(ego):
+            maneuver = getattr(sim.segments[idx], "maneuver", None)
+            if maneuver:
+                next_move = f"{maneuver} in {dist:.0f} m"
+                break
+        current = sim.segments[ego.path[ego.current_road_index]]
+        if getattr(current, "maneuver", None):
+            next_move = f"turning {current.maneuver}" if current.maneuver != "straight" else "crossing"
+        dpg.set_value("EgoNext", next_move)
+
+        inter = getattr(current, "approach_to", None)
+        if inter is None:
+            state, color = "inside", (255, 200, 0)
+        elif ego.id in inter.inside:
+            state, color = "go", (0, 255, 0)
+        elif current.length - ego.x < 40:
+            state, color = "waiting", (255, 80, 80)
+        else:
+            state, color = "-", (200, 200, 200)
+        dpg.set_value("EgoRight", state)
+        dpg.configure_item("EgoRight", color=color)
+
+    def ego_position(self):
+        seg = self.simulation.segments[self.ego.path[self.ego.current_road_index]]
+        return seg.get_point(min(max(self.ego.x / seg.length, 0), 1))
+
+    def set_follow(self):
+        self.follow_ego = dpg.get_value("FollowCheckbox")
+
+    def set_show_paths(self):
+        self.show_paths = dpg.get_value("PathsCheckbox")
 
 
     def mouse_down(self):
@@ -153,6 +243,10 @@ class Window:
             if dpg.is_item_hovered("MainWindow"):
                 self.is_dragging = True
                 self.old_offset = self.offset
+                # Dragging the map means you want to look around: stop following
+                if self.follow_ego:
+                    self.follow_ego = False
+                    dpg.set_value("FollowCheckbox", False)
         
     def mouse_drag(self, sender, app_data):
         if self.is_dragging:
@@ -264,18 +358,24 @@ class Window:
             )
 
     def draw_segments(self):
+        # On the city map show thin path lines on top of the asphalt instead of wide roads
+        color, width = ((80, 200, 255, 160), 0.3) if self.city else ((180, 180, 220), 3.5)
         for segment in self.simulation.segments:
-            dpg.draw_polyline(segment.points, color=(180, 180, 220), thickness=3.5*self.zoom, parent="Canvas")
+            dpg.draw_polyline(segment.points, color=color, thickness=width*self.zoom, parent="Canvas")
             # dpg.draw_arrow(segment.points[-1], segment.points[-2], thickness=0, size=2, color=(0, 0, 0, 50), parent="Canvas")
 
     def draw_vehicles(self):
         for segment in self.simulation.segments:
             for vehicle_id in segment.vehicles:
                 vehicle = self.simulation.vehicles[vehicle_id]
-                progress = vehicle.x / segment.get_length()
+                if self.city:
+                    front, heading = self.simulation.vehicle_pose(vehicle)
+                    draw_car(front, heading, vehicle, "Canvas")
+                    continue
 
+                progress = min(max(vehicle.x / segment.get_length(), 0), 1)
                 position = segment.get_point(progress)
-                heading = segment.get_heading(progress)
+                heading = float(segment.get_heading(progress))
 
                 node = dpg.add_draw_node(parent="Canvas")
                 dpg.draw_line(
@@ -295,24 +395,34 @@ class Window:
         translate = dpg.create_translation_matrix(self.offset)
         scale = dpg.create_scale_matrix([self.zoom, self.zoom])
         dpg.apply_transform("Canvas", screen_center*scale*translate)
+        dpg.apply_transform("MapCanvas", screen_center*scale*translate)
 
 
     def render_loop(self):
         # Events
         self.update_inertial_zoom()
+        if self.follow_ego:
+            pos = self.follow_position()
+            if pos is not None:
+                self.offset = (-float(pos[0]), -float(pos[1]))
         self.update_offset_zoom_slider()
 
         # Remove old drawings
         dpg.delete_item("OverlayCanvas", children_only=True)
         dpg.delete_item("Canvas", children_only=True)
-        
+
         # New drawings
-        self.draw_bg()
-        self.draw_axes()
-        self.draw_grid(unit=10)
-        self.draw_grid(unit=50)
-        self.draw_segments()
+        if self.city:
+            self.draw_bg(color=GRASS)
+        else:
+            self.draw_bg()
+            self.draw_axes()
+            self.draw_grid(unit=10)
+            self.draw_grid(unit=50)
+        if self.show_paths:
+            self.draw_segments()
         self.draw_vehicles()
+        self.draw_extra()
 
         # Apply transformations
         self.apply_transformation()
@@ -322,7 +432,7 @@ class Window:
 
         # Update simulation
         if self.is_running:
-            self.simulation.run(self.speed)
+            self.step(self.speed)
 
     def show(self):
         dpg.show_viewport()

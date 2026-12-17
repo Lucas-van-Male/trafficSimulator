@@ -6,4 +6,5 @@ from .core.vehicle import Vehicle
 from .core.vehicle_generator import VehicleGenerator
 
 from .core.simulation import Simulation
+from .core.city import build_city_grid, populate_city
 from .visualizer.window import Window
