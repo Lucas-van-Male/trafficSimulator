@@ -8,9 +8,13 @@ Works like a standard RL environment (Gym style), but for many cars at once:
 actions[:, 0] = steering (-1 full left, +1 full right)
 actions[:, 1] = pedal    (-1 full brake, +1 full gas)
 
-Observations are ONLY the car's own sensors (see OBS_NAMES). The car never
-gets the track shape, its position, or anything about other cars except
-what its rays measure. Rewards = metres of track progress this step.
+The car's only view of the world is ONE camera in its grill, looking forward
+(100 degrees wide). Per image column it measures the distance to the first
+thing it sees (a depth camera) and how fast that distance shrinks. It cannot
+see beside or behind itself. Besides that it only knows its own speed and
+steering angle (speedometer / steering wheel). It never gets the track shape,
+its position, or information about other cars. Track edges are 1 m high
+walls; touching one is a crash. Rewards = metres of track progress this step.
 All cars are ghosts to each other (they cannot collide with each other).
 """
 import math
@@ -19,11 +23,23 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..ai.sensors import car_corners, corners_to_edges, cast_rays, boxes_overlap
+from .start_grid import start_pose, slot_s, GRID_SLOTS, SLOT_GAP
 
-RAY_ANGLES = np.radians([-90, -60, -40, -25, -12, 0, 12, 25, 40, 60, 90])
-RAY_RANGE = 80.0
+# The grill camera
+CAMERA_FOV_DEG = 100.0       # horizontal field of view
+CAMERA_COLUMNS = 21          # depth measurements across the image (every 5 degrees)
+CAMERA_HEIGHT = 0.6          # m above the road (grill); every object is taller
+RAY_ANGLES = np.radians(np.linspace(-CAMERA_FOV_DEG / 2, CAMERA_FOV_DEG / 2, CAMERA_COLUMNS))
+RAY_RANGE = 80.0             # m the camera can measure
 N_RAYS = len(RAY_ANGLES)
-OBS_NAMES = ([f"ray {int(round(math.degrees(a))):+d}°" for a in RAY_ANGLES]
+
+# Heights of things in the world (used by the 3D camera view)
+WALL_HEIGHT = 1.0
+CAR_HEIGHT = 1.45
+CONE_HEIGHT = 0.9
+BARRIER_HEIGHT = 1.0
+
+OBS_NAMES = ([f"depth {int(round(math.degrees(a))):+d}°" for a in RAY_ANGLES]
              + [f"closing {int(round(math.degrees(a))):+d}°" for a in RAY_ANGLES]
              + ["own speed", "steering angle"])
 ACTION_NAMES = ["steering", "gas / brake"]
@@ -51,8 +67,8 @@ class EnvConfig:
 CAR_LENGTH, CAR_WIDTH = 4.0, 1.8
 WHEELBASE, AXLE_TO_FRONT = 2.7, 3.5
 RATE_FRAMES = 15
-START_S = 10.0
-CRASH_REASONS = ("off track", "crashed")
+START_S = slot_s(0)      # where the cars start: pole position, just behind the line (s = 0)
+CRASH_REASONS = ("hit wall", "crashed")
 
 
 class TrackTraffic:
@@ -60,7 +76,7 @@ class TrackTraffic:
 
     def __init__(self, track, n, rng):
         self.track, self.rng, self.n = track, rng, n
-        self.s = START_S + 60 + np.sort(rng.uniform(0, track.length - 100, n))
+        self.s = 70 + np.sort(rng.uniform(0, track.length - 100, n))
         self.lane = rng.choice([-1.0, 1.0], n) * track.width / 4
         self.v = rng.uniform(4, 9, n)
         self.target = self.v.copy()
@@ -89,10 +105,16 @@ class TrackTraffic:
         self.v = np.maximum(self.v + a * dt, 0)
         self.s = self.s + self.v * dt
 
+    def poses(self):
+        """Front-bumper points (n, 2) and headings (n,) of the traffic cars."""
+        if not self.n:
+            return np.zeros((0, 2)), np.zeros(0)
+        return self.track.pose_at(self.s, self.lane)
+
     def boxes(self):
         if not self.n:
             return np.zeros((0, 4, 2))
-        fronts, heads = self.track.pose_at(self.s, self.lane)
+        fronts, heads = self.poses()
         return car_corners(fronts, heads, CAR_LENGTH)
 
 
@@ -116,7 +138,7 @@ class RaceEnv:
         rng = np.random.default_rng(self.cfg.seed + 1000)
         tr, boxes, kinds = self.track, [], []
         for _ in range(self.cfg.n_obstacles):
-            s = rng.uniform(START_S + 50, tr.length - 20)
+            s = rng.uniform(60, tr.length + START_S - GRID_SLOTS * SLOT_GAP)   # not on the grid
             lateral = rng.uniform(-1, 1) * (tr.width / 2 - 1.5)
             (p,), (h,) = tr.pose_at(np.array([s]), np.array([lateral]))
             if rng.random() < 0.5:
@@ -138,7 +160,7 @@ class RaceEnv:
         self.rng = np.random.default_rng(cfg.seed)
         self.traffic = TrackTraffic(tr, cfg.n_traffic, np.random.default_rng(cfg.seed + 7))
 
-        (front,), (h,) = tr.pose_at(np.array([START_S]))
+        front, h = start_pose(tr)
         fwd = np.array([math.cos(h), math.sin(h)])
         self.fronts = np.tile(front, (n, 1))
         self.rear_axle = self.fronts - fwd * AXLE_TO_FRONT
@@ -153,7 +175,10 @@ class RaceEnv:
 
         idx, _ = tr.locate(self.fronts)
         self.track_idx = idx
-        self.progress = np.zeros(n)        # metres along the track since start
+        # Progress = metres past the start/finish line. Cars start a little behind
+        # it (negative); best_progress only counts from the line, so a lap (and the
+        # finish) is exactly when the front bumper reaches the line again.
+        self.progress = np.full(n, START_S)
         self.best_progress = np.zeros(n)
         self.pace_checkpoint = np.zeros(n)     # best_progress at the last pace check
         self.next_pace_check = cfg.pace_window
@@ -270,7 +295,7 @@ class RaceEnv:
 
         for k, i in enumerate(idx):
             if off[k]:
-                self.kill(i, "off track"); continue
+                self.kill(i, "hit wall"); continue
             if len(solid):
                 near = np.flatnonzero(np.hypot(*(centres - self.fronts[i]).T) < 7)
                 fwd = np.array([math.cos(self.headings[i]), math.sin(self.headings[i])])

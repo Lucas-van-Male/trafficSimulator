@@ -16,16 +16,23 @@ from ..visualizer.city_renderer import draw_car, GRASS
 from .track import generate_track
 from .env import RaceEnv, EnvConfig, RAY_ANGLES, RAY_RANGE, N_RAYS, CAR_LENGTH, CAR_WIDTH, AXLE_TO_FRONT
 from .session import Session, load_models, ModelError, GHOST_EVERY
+from .camera3d import GrillCamera, make_scenery, TRAFFIC_COLORS
+from .start_grid import ground_marks, gantry_boxes, start_pose
 
 PANEL_W = 380
+CAM_W, CAM_H = 480, 290   # pixels of the AI camera view (top right)
 ASPHALT = (70, 72, 76)
 KERB_RED, KERB_WHITE = (200, 30, 30), (240, 240, 240)
-GRAVEL = (196, 180, 140)
+WALL_TOP = (55, 57, 62)
 AGENT_COLOR, LEADER_COLOR, GHOST_COLOR = (255, 140, 0), (220, 30, 30), (60, 140, 255)
 TRAFFIC_COLOR = (150, 155, 165)
 MAX_SKID_MARKS = 4000
 FINISH_W, FINISH_H = 470, 360
 AUTO_DELAY = 3.0      # s the finish screen stays up before auto-starting
+LEADERBOARD_ROWS = 10
+START_HOLD = 2.0      # s at the start of an iteration the followed car is kept (unless it crashes)
+SWITCH_MARGIN = 2.0   # m another car must be ahead before the view switches to it
+MEDALS = [(255, 215, 0), (200, 200, 210), (205, 127, 50)]
 
 
 def fmt_time(t):
@@ -80,6 +87,8 @@ class RaceWindow(Window):
         self.auto_next = False        # start the next iteration by itself?
         self.countdown_end = None     # real time when the auto-start happens
         self.finish_shown_for = None  # iteration whose finish screen is showing
+        self.lights_override = None   # start lights forced by a script (None = automatic)
+        self.lights_were_on = False   # the light show ran: show "LIGHTS OUT" at the launch
 
         track = generate_track(**self.track_cfg)
         self.session = Session(self.models[self.model_name][0](), RaceEnv(track, self.env_cfg),
@@ -90,6 +99,10 @@ class RaceWindow(Window):
         dpg.add_draw_node(tag="SkidCanvas", parent="MainWindow", before="Canvas")
         dpg.add_draw_node(tag="HudCanvas", parent="MainWindow")   # on top, screen pixels
         self.create_finish_window()
+        self.create_camera_window()
+        # Clicking the track view or the panel must not cover the camera window
+        for tag in ("MainWindow", "ControlsWindow"):
+            dpg.configure_item(tag, no_bring_to_front_on_focus=True)
         dpg.set_item_label("RunStopButton", "Start")
         dpg.configure_item("PathsCheckbox", show=False)   # city-mode option, not used here
         self.draw_track()
@@ -109,6 +122,38 @@ class RaceWindow(Window):
         dpg.set_item_width("MainWindow", width - PANEL_W - 15)
         dpg.set_item_height("MainWindow", height - 38)
         dpg.set_item_pos("MainWindow", (PANEL_W, 0))
+        if dpg.does_item_exist("CameraWindow"):
+            dpg.set_item_pos("CameraWindow", (width - CAM_W - 40, 10))
+
+    def create_camera_window(self):
+        """Top right: the grill camera, the only thing the model gets to see."""
+        self.camera = GrillCamera(CAM_W, CAM_H)
+        with dpg.window(tag="CameraWindow", label="AI camera (grill) - the only thing the model sees",
+                        no_collapse=True, no_close=True, no_resize=True, autosize=True, no_scrollbar=True):
+            dpg.add_drawlist(width=CAM_W, height=CAM_H, tag="CameraDraw")
+            dpg.add_text("", tag="CameraCaption", color=(180, 180, 180))
+            dpg.add_checkbox(label="Show measurement dots", tag="CameraDots", default_value=False,
+                             callback=lambda s, a: setattr(self.camera, "show_dots", a))
+        self.resize_windows()
+
+    def draw_camera(self):
+        env = self.session.env
+        if not env.n:
+            return
+        lead = self.followed()
+        if self.fast:
+            dpg.delete_item("CameraDraw", children_only=True)
+            dpg.draw_text((CAM_W / 2 - 120, CAM_H / 2 - 10), "camera view paused in fast mode", size=16,
+                          color=(200, 200, 200), parent="CameraDraw")
+            return
+        lit = self.start_lights()
+        if lit:   # countdown: the view from pole position, looking at the start lights
+            self.camera.render(env, lead, "CameraDraw", self.trees, pose=start_pose(env.track), lights=lit)
+            dpg.set_value("CameraCaption", "On the grid: waiting for the lights to go out...")
+            return
+        self.camera.render(env, lead, "CameraDraw", self.trees)
+        dpg.set_value("CameraCaption", f"Red car #{lead + 1}: height {self.camera.h:.1f} m, "
+                                       f"{len(RAY_ANGLES)} depth columns, other AI cars are invisible ghosts")
 
     def toggle(self):
         super().toggle()
@@ -118,9 +163,29 @@ class RaceWindow(Window):
     def has_follow_target(self):
         return True
 
+    def followed(self):
+        """The red car: the leading car, but without jumping around.
+
+        - First START_HOLD seconds of an iteration: keep the same car (all cars
+          start level, so the leader changes every frame), unless it crashes.
+        - After that: switch only when another car is SWITCH_MARGIN metres ahead.
+        - A car that is out (crashed, too slow, finished) hands over at once.
+        """
+        s, env = self.session, self.session.env
+        best = s.leader()
+        cur = getattr(self, "_followed", None)
+        key = (s.iteration, id(env))
+        restarted = key != getattr(self, "_followed_key", None) or env.t < getattr(self, "_followed_t", 0.0)
+        self._followed_key, self._followed_t = key, env.t
+        if restarted or cur is None or cur >= env.n or not env.alive[cur]:
+            self._followed = best
+        elif env.t >= START_HOLD and env.best_progress[best] > env.best_progress[cur] + SWITCH_MARGIN:
+            self._followed = best
+        return self._followed
+
     def follow_position(self):
         env = self.session.env
-        return env.fronts[self.session.leader()] if env.n else None
+        return env.fronts[self.followed()] if env.n else None
 
     def step(self, n):
         try:
@@ -157,6 +222,16 @@ class RaceWindow(Window):
                              callback=lambda s, a: self.set_auto(a))
             dpg.add_text("", tag="IterState", wrap=wrap, color=(190, 190, 190))
 
+        with dpg.collapsing_header(label="Leaderboard (fastest car per iteration)", default_open=True):
+            dpg.add_text("Nobody finished yet.", tag="LeaderboardEmpty", color=(190, 190, 190))
+            with dpg.table(header_row=True, borders_innerH=True, tag="LeaderboardTable", show=False):
+                for label in ("place", "iteration", "time", "behind #1"):
+                    dpg.add_table_column(label=label)
+                for r in range(LEADERBOARD_ROWS):
+                    with dpg.table_row():
+                        for c in range(4):
+                            dpg.add_text("", tag=f"LB_{r}_{c}")
+
         with dpg.collapsing_header(label="Model", default_open=True):
             dpg.add_combo(list(self.models), default_value=self.model_name, tag="ModelCombo",
                           width=-1, callback=lambda s, a: self.select_model(a))
@@ -187,7 +262,7 @@ class RaceWindow(Window):
                                default_value=self.env_cfg.n_traffic)
             dpg.add_slider_int(tag="TimeSlider", label="seconds / iteration", min_value=20, max_value=300,
                                default_value=int(self.env_cfg.max_time))
-            dpg.add_button(label="Build track (model keeps what it learned)", callback=self.rebuild_track)
+            dpg.add_button(label="Build track (model starts from zero)", callback=self.rebuild_track)
             dpg.add_text("", tag="TrackInfo", color=(190, 190, 190))
 
         with dpg.collapsing_header(label="Training", default_open=True):
@@ -291,7 +366,7 @@ class RaceWindow(Window):
         for r in range(5):
             row = h["ranking"][r] if r < len(h["ranking"]) else None
             values = ("", "", "", "", "") if row is None else (
-                str(r + 1), f"#{row['car']}", row["status"], fmt_time(row["time"]),
+                str(r + 1), f"#{row['car'] + 1}", row["status"], fmt_time(row["time"]),
                 f"{row['distance']:.0f} m")
             for c, v in enumerate(values):
                 dpg.set_value(f"Fin_{r}_{c}", v)
@@ -352,6 +427,40 @@ class RaceWindow(Window):
         dpg.set_value("FinCountdown", msg)
         dpg.set_value("IterState", f"Iteration {s.iteration} finished. {msg}")
 
+    def start_lights(self):
+        """F1 start lights: how many of the 5 red lights are on (0 = off / lights out).
+        They come on one by one during the countdown before an iteration starts.
+        lights_override (set by a recording script) wins when it is not None."""
+        if self.lights_override is not None:
+            return self.lights_override
+        s = self.session
+        if not (s.waiting and self.auto_next and self.countdown_end and self.is_running) or self.fast:
+            return 0
+        left = self.countdown_end - time.perf_counter()
+        return int(min(5, max(1, (AUTO_DELAY - left) / (AUTO_DELAY * 0.8 / 5) + 1)))
+
+    def draw_start_lights(self, p, x, y):
+        """Light board under the counter: during the countdown, and 'LIGHTS OUT' at the launch."""
+        lit = self.start_lights()
+        env = self.session.env
+        speed = max(1, dpg.get_value("SpeedInput") or 1)      # about 1.2 s on screen at any speed
+        launch = not lit and not self.session.waiting and env.t < 1.2 * speed and self.lights_were_on
+        if lit:
+            self.lights_were_on = True
+        elif not launch:
+            self.lights_were_on = False
+            return
+        w, h = 330, 74
+        dpg.draw_rectangle((x, y), (x + w, y + h), color=(0, 0, 0, 0), fill=(10, 10, 12, 230), rounding=8, parent=p)
+        for k in range(5):
+            cx = x + 37 + k * 64
+            for row in (0, 1):
+                on = k < lit
+                dpg.draw_circle((cx, y + 20 + row * 34), 13, color=(40, 40, 40),
+                                fill=(255, 30, 30) if on else (55, 14, 14), parent=p)
+        if launch:
+            dpg.draw_text((x + w + 14, y + 16), "LIGHTS OUT!", size=34, color=(255, 255, 255), parent=p)
+
     def draw_hud(self):
         """Big counter on top of the track view (screen pixels)."""
         dpg.delete_item("HudCanvas", children_only=True)
@@ -369,7 +478,7 @@ class RaceWindow(Window):
 
         # Progress bar: how far the red car is towards the finish line
         race = env.cfg.laps * env.track.length
-        lead = s.leader()
+        lead = self.followed()
         frac = min(env.best_progress[lead] / race, 1.0)
         bx0, by0, bx1, by1 = x + 14, y + 78, x + w - 14, y + 92
         dpg.draw_rectangle((bx0, by0), (bx1, by1), color=(90, 90, 90), fill=(50, 50, 55), parent=p)
@@ -383,6 +492,19 @@ class RaceWindow(Window):
                                         f"  |  white line = last iteration",
                       size=13, color=(200, 200, 200), parent=p)
 
+        # Which car the camera follows, next to the counter
+        sx, sw = x + w + 12, 250
+        dpg.draw_rectangle((sx, y), (sx + sw, y + 70), color=(0, 0, 0, 0), fill=(15, 15, 20, 200),
+                           rounding=8, parent=p)
+        dpg.draw_rectangle((sx, y), (sx + 8, y + 70), color=(0, 0, 0, 0), fill=LEADER_COLOR, rounding=4, parent=p)
+        dpg.draw_text((sx + 20, y + 6), "SPECTATING", size=15, color=(190, 190, 190), parent=p)
+        dpg.draw_text((sx + 20, y + 24), f"CAR #{lead + 1}", size=32, color=(255, 255, 255), parent=p)
+        state = env.status[lead]
+        if state != "driving":
+            dpg.draw_text((sx + 140, y + 34), state.upper(), size=15,
+                          color=(120, 255, 140) if state == "finished" else (255, 110, 90), parent=p)
+        self.draw_start_lights(p, x, y + 130)
+
     # ------------------------------------------------------------ actions
     def update_model_text(self):
         cls, path = self.models[self.model_name]
@@ -391,6 +513,7 @@ class RaceWindow(Window):
 
     def select_model(self, name):
         self.model_name = name
+        dpg.set_value("ModelCombo", name)
         self.clear_error()
         try:
             self.session.set_model(self.models[name][0]())
@@ -442,13 +565,11 @@ class RaceWindow(Window):
         except RuntimeError as e:
             dpg.set_value("TrackInfo", str(e))
             return
-        try:
-            self.session.set_env(RaceEnv(track, self.env_cfg))
-        except ModelError as e:
-            self.show_error(str(e))
-        self.session.ghosts.clear()   # old replays belong to the old track
+        # New track = new start: a fresh model that has learned nothing yet
+        self.session.env = RaceEnv(track, self.env_cfg)
         self.draw_track()
-        self.after_reset()
+        self.select_model(self.model_name)
+        dpg.set_value("ModelStatus", "New track: the model forgot everything and learns from zero.")
 
     def after_reset(self):
         self.plotted = -1
@@ -473,34 +594,38 @@ class RaceWindow(Window):
         def quad(a, b, c, d, color):
             dpg.draw_quad(a, b, c, d, color=color, fill=color, thickness=1, parent=parent)
 
-        # Gravel run-off, kerbs (red/white every 3 m), asphalt
+        # Trees on the grass (the same ones the 3D camera shows)
+        self.trees = make_scenery(tr, tr.seed)
+        ring = np.stack([np.cos(np.linspace(0, 2 * np.pi, 13)), np.sin(np.linspace(0, 2 * np.pi, 13))], axis=1)
+
+        def disc(cx, cy, r, fill):   # circles in world metres (draw_circle radius would not zoom)
+            dpg.draw_polygon((ring * r + (cx, cy)).tolist(), color=fill, fill=fill, thickness=0, parent=parent)
+
+        for x, y, height, radius in self.trees:
+            disc(x + 1.2, y + 1.2, radius, (0, 0, 0, 50))
+            disc(x, y, radius, (45, 100, 50))
+            disc(x - radius * 0.25, y - radius * 0.25, radius * 0.55, (60, 125, 62))
+        # Asphalt, kerbs on the inside of the edges (red/white), 1 m walls on the edges
         step = 2
         for i in range(0, n, step):
             j = (i + step) % n
-            quad(L[i] - nrm[i] * 5, L[j] - nrm[j] * 5, R[j] + nrm[j] * 5, R[i] + nrm[i] * 5, GRAVEL)
-        for i in range(0, n, 3):
-            j = (i + 3) % n
-            c = KERB_RED if (i // 3) % 2 else KERB_WHITE
-            quad(L[i] - nrm[i] * 1.2, L[j] - nrm[j] * 1.2, L[j], L[i], c)
-            quad(R[i], R[j], R[j] + nrm[j] * 1.2, R[i] + nrm[i] * 1.2, c)
-        for i in range(0, n, step):
-            j = (i + step) % n
             quad(L[i], L[j], R[j], R[i], ASPHALT)
-        # Dashed white edge lines just inside the kerbs
         for i in range(0, n, 2):
-            j = (i + 1) % n
-            for side, edge in ((1, L), (-1, R)):
-                a, b = edge[i] + side * nrm[i] * 0.5, edge[j] + side * nrm[j] * 0.5
-                quad(a - side * nrm[i] * 0.15, b - side * nrm[j] * 0.15, b, a, (230, 230, 230))
-        # Chequered start / finish line
-        p, t, nm = tr.center[0], tr.tangent[0], nrm[0]
-        cells = int(tr.width / 1.0)
-        for r in range(2):
-            for c in range(cells):
-                col = (250, 250, 250) if (r + c) % 2 else (20, 20, 20)
-                o = -tr.width / 2 + c
-                a = p + nm * o + t * r
-                quad(a, a + nm, a + nm + t, a + t, col)
+            j = (i + 2) % n
+            c = KERB_RED if (i // 4) % 2 else KERB_WHITE
+            quad(L[i], L[j], L[j] + nrm[j] * 1.0, L[i] + nrm[i] * 1.0, c)
+            quad(R[i] - nrm[i] * 1.0, R[j] - nrm[j] * 1.0, R[j], R[i], c)
+        for i in range(0, n, 2):
+            j = (i + 2) % n
+            for side, edge in ((-1, L), (1, R)):   # thin dark wall just outside the edge
+                a0, b0 = edge[i], edge[j]
+                quad(a0, b0, b0 + side * nrm[j] * 0.4, a0 + side * nrm[i] * 0.4, WALL_TOP)
+        # Start / finish straight: chequered line, F1 grid boxes behind it, and the
+        # start-light gantry over the track (seen from above: its beam and posts)
+        for q, col in ground_marks(tr):
+            quad(*q, col)
+        for foot, z0, z1, col in gantry_boxes(tr):
+            dpg.draw_quad(*foot, color=(25, 25, 30, 220), fill=(*col, 200), thickness=1, parent=parent)
         # Obstacles
         env = self.session.env
         for box, kind in zip(env.obstacles, env.obstacle_kinds):
@@ -548,9 +673,10 @@ class RaceWindow(Window):
             draw_car((x, y), h, ghost, "Canvas", color=GHOST_COLOR, alpha=170)
 
         # Traffic
-        boxes = env.traffic.boxes()
-        for box in boxes:
-            dpg.draw_quad(*box, color=(20, 20, 20), fill=TRAFFIC_COLOR, thickness=1, parent="Canvas")
+        fronts, heads = env.traffic.poses()
+        for k, (front, heading) in enumerate(zip(fronts, heads)):
+            car = SimpleNamespace(l=CAR_LENGTH, a=0.0, v=env.traffic.v[k])
+            draw_car(front, heading, car, "Canvas", color=TRAFFIC_COLORS[k % len(TRAFFIC_COLORS)])
 
         # Crash markers
         for (x, y), reason in env.crashes:
@@ -560,16 +686,30 @@ class RaceWindow(Window):
         if not self.fast:
             self.draw_skids()
 
-        lead = s.leader()
+        lead = self.followed()
         for i in range(env.n):
             if env.alive[i] and i != lead:
                 car = SimpleNamespace(l=CAR_LENGTH, a=env.a[i], v=env.v[i])
                 draw_car(env.fronts[i], env.headings[i], car, "Canvas", color=AGENT_COLOR, alpha=90)
                 if self.show_all_rays:
                     self.draw_rays(i, 0.35)
+        self.draw_fov(lead)
         self.draw_rays(lead)
         car = SimpleNamespace(l=CAR_LENGTH, a=env.a[lead], v=env.v[lead])
-        draw_car(env.fronts[lead], env.headings[lead], car, "Canvas", color=LEADER_COLOR)
+        draw_car(env.fronts[lead], env.headings[lead], car, "Canvas", color=LEADER_COLOR,
+                 steer=env.steer[lead], stripe=True)
+
+    def draw_fov(self, i):
+        """Shaded wedge: the part of the world the grill camera of car i can see."""
+        env = self.session.env
+        fx, fy = env.fronts[i]
+        pts = []
+        for j, ang in enumerate(RAY_ANGLES):
+            a = env.headings[i] + ang
+            d = env.dists[i, j]
+            pts.append((fx + math.cos(a) * d, fy + math.sin(a) * d))
+        for p, q in zip(pts[:-1], pts[1:]):
+            dpg.draw_triangle((fx, fy), p, q, color=(0, 0, 0, 0), fill=(255, 230, 120, 45), parent="Canvas")
 
     def draw_rays(self, i, alpha_scale=1.0):
         env = self.session.env
@@ -603,6 +743,7 @@ class RaceWindow(Window):
         self.apply_transformation()
         dpg.apply_transform("SkidCanvas", self._transform())
         self.draw_hud()
+        self.draw_camera()
         self.update_panels()
         self.handle_waiting()
 
@@ -618,7 +759,7 @@ class RaceWindow(Window):
     # ------------------------------------------------------------ panels
     def update_extra_panels(self):
         s, env = self.session, self.session.env
-        lead = s.leader()
+        lead = self.followed()
         L = env.track.length
         dpg.set_value("IterText", str(s.iteration))
         dpg.set_value("AliveText", f"{int(env.alive.sum())} / {env.n}")
@@ -651,6 +792,7 @@ class RaceWindow(Window):
                 best = h["fastest"] if best is None else min(best, h["fastest"])
                 rec_x.append(h["iteration"]); rec_y.append(best)
             dpg.set_value("RecordSeries", [rec_x, rec_y])
+            self.update_leaderboard(done)
             for axis in ("IterAxis", "ScoreAxis", "TimeIterAxis", "TimeAxis"):
                 dpg.fit_axis_data(axis)
             if s.ghosts:
@@ -663,6 +805,25 @@ class RaceWindow(Window):
         else:
             dpg.set_value("GhostInfo", "Finish at least one iteration on this track to replay it.")
         self.draw_brain(lead)
+
+    def update_leaderboard(self, done):
+        """Iterations ranked by the time of their fastest car (one entry per iteration)."""
+        ranked = sorted(done, key=lambda h: h["fastest"])[:LEADERBOARD_ROWS]
+        dpg.configure_item("LeaderboardEmpty", show=not ranked)
+        dpg.configure_item("LeaderboardTable", show=bool(ranked))
+        latest = self.session.history[-1]["iteration"] if self.session.history else None
+        for r in range(LEADERBOARD_ROWS):
+            if r < len(ranked):
+                h = ranked[r]
+                gap = "-" if r == 0 else f"+{h['fastest'] - ranked[0]['fastest']:.1f} s"
+                new = "  NEW" if h["iteration"] == latest else ""   # the iteration that just finished
+                values = (f"{r + 1}.", f"{h['iteration']}{new}", fmt_time(h["fastest"]), gap)
+                color = MEDALS[r] if r < 3 else (220, 220, 220)
+            else:
+                values, color = ("", "", "", ""), (220, 220, 220)
+            for c, v in enumerate(values):
+                dpg.set_value(f"LB_{r}_{c}", v)
+                dpg.configure_item(f"LB_{r}_{c}", color=color)
 
     def draw_brain(self, i):
         dpg.delete_item("BrainDraw", children_only=True)
@@ -716,7 +877,7 @@ class RaceWindow(Window):
         # Labels: input groups and output names
         if len(acts[0]) == env.n_obs:
             y0 = ys[0]
-            for text, a, b in (("distance rays", 0, N_RAYS - 1), ("closing speed", N_RAYS, 2 * N_RAYS - 1)):
+            for text, a, b in (("camera depth", 0, N_RAYS - 1), ("closing speed", N_RAYS, 2 * N_RAYS - 1)):
                 dpg.draw_text((0, (y0[a] + y0[b]) / 2 - 7), text, size=13, color=(220, 220, 220), parent="BrainDraw")
                 dpg.draw_line((88, y0[a]), (88, y0[b]), color=(160, 160, 160), parent="BrainDraw")
             for k, text in ((2 * N_RAYS, "own speed"), (2 * N_RAYS + 1, "steering")):

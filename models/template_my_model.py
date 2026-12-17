@@ -10,10 +10,10 @@ After every iteration it keeps the change to W if the score improved,
 otherwise it goes back and tries a different random change.
 
 What you get each step (obs[i] for car i, see trafficSimulator/racing/model_api.py):
-    obs[i, 0:11]  distance rays  -90..+90 deg   (0 = touching, 1 = free)
-    obs[i, 11:22] closing speed per ray
-    obs[i, 22]    own speed
-    obs[i, 23]    steering angle
+    obs[i, 0:21]  grill camera depth, 21 columns -50..+50 deg   (0 = touching, 1 = free)
+    obs[i, 21:42] closing speed per column
+    obs[i, 42]    own speed
+    obs[i, 43]    steering angle
 What you return: actions (n_cars, 2) in [-1, 1]:  [steering, pedal]
 """
 import numpy as np

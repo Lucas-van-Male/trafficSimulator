@@ -1,4 +1,4 @@
-"""Draws a CityMap (roads, sidewalks, blocks, lane markings) with Dear PyGui.
+﻿"""Draws a CityMap (roads, sidewalks, blocks, lane markings) with Dear PyGui.
 
 All shapes are filled polygons in world metres, so they scale with the
 camera transform instead of having a fixed pixel thickness.
@@ -146,8 +146,16 @@ def car_shape(front, heading, length, width=CAR_WIDTH):
     return at
 
 
-def draw_car(front, heading, vehicle, parent, color=None, alpha=255):
-    """Draw a car. `vehicle` needs l, a, v (and is_ego/id when no color given)."""
+def _shade(color, f):
+    return tuple(int(max(0, min(255, v * f))) for v in color[:3])
+
+
+def draw_car(front, heading, vehicle, parent, color=None, alpha=255, steer=0.0, stripe=False):
+    """Draw a car seen from above. `vehicle` needs l, a, v (and is_ego/id when no color given).
+
+    steer: front-wheel angle in radians (wheels turn with it).
+    stripe: racing stripes over the bonnet and roof.
+    """
     l, w = vehicle.l, CAR_WIDTH
     at = car_shape(front, heading, l)
     if color is None:
@@ -157,23 +165,55 @@ def draw_car(front, heading, vehicle, parent, color=None, alpha=255):
         body = [at(0, -w/2), at(0, w/2), at(l, w/2), at(l, -w/2)]
         dpg.draw_quad(*body, color=(*color, alpha), fill=(*color, alpha), thickness=0, parent=parent)
         return
+    hw = w / 2
 
-    body = [at(0.15, -w/2), at(0.15, w/2), at(l, w/2), at(l, -w/2)]
-    dpg.draw_quad(*body, color=(20, 20, 20), fill=color, thickness=1, parent=parent)
-    # Windscreen and rear window
-    wind = [at(1.1, -w/2 + 0.2), at(1.1, w/2 - 0.2), at(1.7, w/2 - 0.25), at(1.7, -w/2 + 0.25)]
-    dpg.draw_quad(*wind, color=(30, 40, 55), fill=(30, 40, 55), thickness=0, parent=parent)
-    rear = [at(l - 0.9, -w/2 + 0.25), at(l - 0.9, w/2 - 0.25), at(l - 0.5, w/2 - 0.2), at(l - 0.5, -w/2 + 0.2)]
-    dpg.draw_quad(*rear, color=(30, 40, 55), fill=(30, 40, 55), thickness=0, parent=parent)
+    def poly(pts, fill, outline=None, thick=0):
+        pts = list(pts) + [pts[0]]
+        dpg.draw_polygon(pts, color=outline or fill, fill=fill, thickness=thick, parent=parent)
+
+    # Shadow, then the four wheels (front ones turned by `steer`)
+    poly([at(0.1, -hw - 0.05), at(0.1, hw + 0.15), at(l + 0.15, hw + 0.15), at(l + 0.15, -hw - 0.05)], (0, 0, 0, 70))
+    cs, sn = math.cos(steer), math.sin(steer)
+    for along, turned in ((0.75, True), (l - 0.75, False)):
+        for side in (-1, 1):
+            cx, cy = along, side * (hw - 0.12)
+            pts = []
+            for da, dc in ((-0.33, -0.12), (-0.33, 0.12), (0.33, 0.12), (0.33, -0.12)):
+                if turned:   # rotate the tyre: + steer turns the nose to the right
+                    da, dc = da * cs + dc * sn, -da * sn + dc * cs
+                pts.append(at(cx + da, cy + dc))
+            poly(pts, (18, 18, 18))
+
+    # Body with chamfered corners (rounder nose, squarer tail)
+    body = [at(0.0, -hw + 0.35), at(0.0, hw - 0.35), at(0.25, hw), at(l - 0.15, hw),
+            at(l, hw - 0.2), at(l, -hw + 0.2), at(l - 0.15, -hw), at(0.25, -hw)]
+    poly(body, color, (20, 20, 20), 1)
+    # Side mirrors
+    for side in (-1, 1):
+        poly([at(1.45, side * hw), at(1.45, side * (hw + 0.22)), at(1.65, side * (hw + 0.2)),
+              at(1.65, side * hw)], _shade(color, 0.7))
+    # Cabin: windscreen, roof, rear window
+    glass = (35, 48, 66)
+    poly([at(1.15, -hw + 0.18), at(1.15, hw - 0.18), at(1.75, hw - 0.22), at(1.75, -hw + 0.22)], glass)
+    poly([at(1.75, -hw + 0.22), at(1.75, hw - 0.22), at(l - 1.0, hw - 0.24), at(l - 1.0, -hw + 0.24)],
+         _shade(color, 0.82))
+    poly([at(l - 1.0, -hw + 0.24), at(l - 1.0, hw - 0.24), at(l - 0.55, hw - 0.3), at(l - 0.55, -hw + 0.3)], glass)
+    # Side windows (thin strips along the roof)
+    for side in (-1, 1):
+        poly([at(1.8, side * (hw - 0.1)), at(1.8, side * (hw - 0.2)), at(l - 1.05, side * (hw - 0.22)),
+              at(l - 1.05, side * (hw - 0.12))], glass)
+    if stripe:
+        for off in (-0.22, 0.12):
+            poly([at(0.05, off), at(0.05, off + 0.1), at(l - 0.02, off + 0.1), at(l - 0.02, off)],
+                 (245, 245, 245))
     # Headlights
     for side in (-1, 1):
-        hl = [at(0.15, side * (w/2 - 0.1)), at(0.15, side * (w/2 - 0.5)),
-              at(0.35, side * (w/2 - 0.5)), at(0.35, side * (w/2 - 0.1))]
-        dpg.draw_quad(*hl, color=(255, 240, 180), fill=(255, 240, 180), thickness=0, parent=parent)
+        poly([at(0.06, side * (hw - 0.4)), at(0.12, side * (hw - 0.12)), at(0.32, side * (hw - 0.1)),
+              at(0.3, side * (hw - 0.45))], (255, 244, 190))
     # Brake lights when braking
     braking = vehicle.a < -0.5 or vehicle.v < 0.1
-    tail = (255, 40, 40) if braking else (120, 20, 20)
+    tail = (255, 40, 40) if braking else (130, 20, 20)
     for side in (-1, 1):
-        tl = [at(l - 0.25, side * (w/2 - 0.1)), at(l - 0.25, side * (w/2 - 0.5)),
-              at(l, side * (w/2 - 0.5)), at(l, side * (w/2 - 0.1))]
-        dpg.draw_quad(*tl, color=tail, fill=tail, thickness=0, parent=parent)
+        poly([at(l - 0.2, side * (hw - 0.12)), at(l - 0.2, side * (hw - 0.5)), at(l - 0.02, side * (hw - 0.48)),
+              at(l - 0.02, side * (hw - 0.2))], tail)
+

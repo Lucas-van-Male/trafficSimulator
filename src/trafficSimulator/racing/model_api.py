@@ -19,11 +19,15 @@ Population methods (neuroevolution, CEM, ...) use many cars and learn in
 end_iteration. Reinforcement learning (Q-learning, policy gradients, ...)
 can use 1 or more cars and learn in observe() every step.
 
+The car's only view is a camera in its grill: 100 degrees wide, 21 columns
+(every 5 degrees, from -50 = left edge of the image to +50 = right edge).
 Observations (obs[i] for car i), all scaled to roughly [-1, 1]:
-    0-10  : distance rays at -90..+90 degrees, 0 = touching, 1 = nothing in 80 m
-    11-21 : closing speed per ray (how fast that distance shrinks), / max speed
-    22    : own speed / max speed
-    23    : current steering angle / max steering angle
+    0-20  : depth per camera column: 0 = touching, 1 = nothing within 80 m
+    21-41 : closing speed per column (how fast that depth shrinks), / max speed
+    42    : own speed / max speed           (speedometer, not the camera)
+    43    : current steering angle / max    (steering wheel, not the camera)
+Use N_RAYS and RAY_ANGLES from trafficSimulator.racing.env instead of
+hard-coding these numbers, so your model keeps working if the camera changes.
 Actions (actions[i]):
     0 : steering  -1 = full left, +1 = full right
     1 : pedal     -1 = full brake, +1 = full gas
@@ -33,7 +37,8 @@ Score per car (end of iteration):
     finished       -> race distance + 10 points per second faster than the time limit
 so getting further is always better, and once cars finish, faster is better.
 
-The car never knows the track, its position, or the other cars.
+The car never knows the track, its position, or the other cars. It cannot see
+beside or behind itself. Track edges are 1 m high walls; touching one = crash.
 """
 import numpy as np
 
@@ -68,7 +73,7 @@ class DrivingModel:
     def end_iteration(self, scores, info):
         """Learn from the iteration. scores: (n_cars,) see the module docstring.
 
-        info has: 'status' (how each car ended: finished/crashed/off track/
+        info has: 'status' (how each car ended: finished/crashed/hit wall/
         too slow/driving), 'best_lap' (seconds or None per car).
         May return a dict of extra numbers to show in the simulator.
         """

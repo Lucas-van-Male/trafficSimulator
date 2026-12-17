@@ -29,22 +29,32 @@ in the Model panel. Fix the file, press **Reload models**, and try again.
 ### What your model gets and returns
 
 ```python
-def act(self, obs, alive):      # obs: (n_cars, 24), alive: (n_cars,) bool
+def act(self, obs, alive):      # obs: (n_cars, 44), alive: (n_cars,) bool
     return actions              # (n_cars, 2) in [-1, 1]: [steering, pedal]
 ```
 
+The model only gets what a **depth camera in the grill** sees: 0.6 m above the
+road, looking forward with a 100 degree field of view, split into 21 columns
+(one every 5 degrees). The window shows this camera in 3D at the top right.
+
 | obs column | meaning |
 |---|---|
-| 0-10 | distance rays at -90, -60, -40, -25, -12, 0, 12, 25, 40, 60, 90 degrees (0 = touching, 1 = nothing within 80 m) |
-| 11-21 | closing speed per ray: how fast that distance is shrinking (like radar) |
-| 22 | own speed (1 = 108 km/h) |
-| 23 | current steering angle (-1 full left, +1 full right) |
+| 0-20 | camera depth per column, from -50 (left) to +50 degrees (right) (0 = touching, 1 = nothing within 80 m) |
+| 21-41 | closing speed per column: how fast that distance is shrinking (like radar) |
+| 42 | own speed (1 = 108 km/h, the speedometer) |
+| 43 | current steering angle (-1 full left, +1 full right, the steering wheel) |
+
+Use `N_RAYS` and `RAY_ANGLES` from `trafficSimulator.racing.env` instead of
+hard-coding 21, so your model keeps working if the camera changes.
 
 Steering: -1 = full left, +1 = full right. Pedal: -1 = full brake, +1 = full gas.
 
 The car is fully **insulated**: it never gets the track shape, its position,
-or anything about other cars except what its rays measure. Rays do not say
-*what* they hit (kerb, cone or car), only how far away it is.
+or anything about other cars except what its camera measures. It cannot see
+behind or beside itself. The camera does not say *what* it sees (wall, cone
+or car), only how far away it is. Everything in the world has height (walls
+1 m, cones 0.9 m, cars 1.45 m), so the camera at 0.6 m sees all of it. Other
+AI cars are ghosts: they are not seen and cannot be hit.
 
 ### The learning loop
 
@@ -78,7 +88,7 @@ cars finish, a faster time is better.
 - Max 30 m/s, 4 m/s² acceleration, 9 m/s² braking.
 - Tyre grip 9 m/s²: steering harder than that makes the car **slide**. It
   turns less than the wheels point, runs wide and loses speed (skid marks).
-- A car is out when a corner leaves the track (off track), it hits an obstacle
+- The track has a 1 m wall along both edges. A car is out when it touches a wall (hit wall), it hits an obstacle
   or traffic car (crashed), it covers less than 8 m in a 5 s window (too slow:
   crawling, standing still or driving backwards), or it crosses the finish
   line after 1 lap (finished).
